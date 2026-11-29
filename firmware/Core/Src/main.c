@@ -38,17 +38,20 @@
 /* Fixed 100 Hz (10.00 ms) PID control loop period */
 #define LOOP_DT_SEC             0.010f
 
+/* Set to 1 only when 3x VL53LXX-V2 ToF sensors (with XSHUT on PG0-PG2) are connected */
+#define ENABLE_TOF_SENSORS      0
+
 /* Target base wheel speeds in quadrature encoder ticks per 10 ms (tune 10..30 for your gearbox) */
 #define BASE_SPEED_TICKS_10MS   16.0f
 #define MAZE_SPEED_TICKS_10MS   13.0f
 #define MANUAL_SPEED_TICKS_10MS 18.0f
 #define TURN_MAX_TICKS_10MS     14.0f
 
-/* Micro-servo pulse width presets in microseconds (600..2400 us) */
-#define SERVO_LIFT_UP_US        1800U /* Arm raised in carry pose */
-#define SERVO_LIFT_DOWN_US      1150U /* Arm lowered for 40 mm ping-pong ball pickup */
-#define SERVO_CLAW_OPEN_US      1100U /* Gripper jaws open */
-#define SERVO_CLAW_CLOSE_US     1750U /* Gripper jaws closed around ball */
+/* Dual mirror-mounted front gripper door presets in microseconds (600..2400 us) */
+#define SERVO_LEFT_OPEN_US      1850U /* PB10 (Left door) swung open outward */
+#define SERVO_LEFT_CLOSE_US     1150U /* PB10 (Left door) closed inward around ball */
+#define SERVO_RIGHT_OPEN_US     1150U /* PB11 (Right door) swung open outward (mirror) */
+#define SERVO_RIGHT_CLOSE_US    1850U /* PB11 (Right door) closed inward around ball */
 /* USER CODE END PD */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -68,8 +71,10 @@ DMA_HandleTypeDef hdma_adc1;
 
 /* USER CODE BEGIN PV */
 /* Global telemetry structs — add these to STM32CubeIDE "Live Expressions" while debugging! */
-volatile uint32_t       alive_counter  = 0U;         /* Increments 100x/sec to prove main loop is running */
-volatile int32_t        live_line_err  = 0;          /* Live line error (-2000..+2000) for Live Expressions */
+volatile uint32_t       alive_counter   = 0U;         /* Increments 100x/sec to prove main loop is running */
+volatile int32_t        live_line_err   = 0;          /* Live line error (-2000..+2000) for Live Expressions */
+volatile uint8_t        i2c_found[8]    = {0};        /* Startup I2C1 scan results (e.g. 0x29, 0x68) */
+volatile uint8_t        i2c_found_count = 0U;
 volatile RobotState_t   robot_state    = STATE_AUTO_LINE_FOLLOW;
 volatile StationColor_t target_station = COLOR_NONE; /* Latched: 1=Red/Ball1, 2=Blue/Ball2, 3=Green/Ball3 */
 volatile uint8_t        branch_counter = 0U;         /* Counts perpendicular ball branches passed */
@@ -80,9 +85,13 @@ MPU6050_Data_t   imu_data;
 ToF_Distances_t  tof_data = {8190U, 8190U, 8190U};   /* Init to clear path so boot never false-triggers */
 TCS34725_Data_t  color_data;
 
-static uint16_t current_lift_us = SERVO_LIFT_UP_US;
-static uint16_t current_claw_us = SERVO_CLAW_OPEN_US;
-static int32_t  last_line_err   = 0;
+static uint16_t       current_left_servo_us  = SERVO_LEFT_OPEN_US;
+static uint16_t       current_right_servo_us = SERVO_RIGHT_OPEN_US;
+static uint16_t       pending_right_servo_us = SERVO_RIGHT_OPEN_US;
+static uint8_t        right_servo_delay_10ms = 0U; /* 250 ms stagger between Left & Right servos */
+static StationColor_t last_seen_color        = COLOR_NONE;
+static uint8_t        color_stable_cnt       = 0U;
+static int32_t        last_line_err          = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -109,6 +118,10 @@ static void Handle_Bluetooth_Command(char cmd)
     }
     if (cmd == 'T' || cmd == 't') {
         robot_state = STATE_AUTO_LINE_FOLLOW;
+        target_station = COLOR_NONE;
+        branch_counter = 0U;
+        cross_latch    = 0U;
+        color_stable_cnt = 0U;
         DrivePID_Reset(&drive_pid);
         MPU6050_Reset_Yaw(&imu_data);
         Bluetooth_Send_String("MODE:AUTO_LINE_PID\r\n");
@@ -141,21 +154,27 @@ static void Handle_Bluetooth_Command(char cmd)
                 Bluetooth_Send_String("CMD:R\r\n");
                 break;
 
-            case 'G': case 'g': /* Close gripper claw to grab 40 mm ping-pong ball */
-                current_claw_us = SERVO_CLAW_CLOSE_US;
-                Servo_Set_Pulse_Us(current_lift_us, current_claw_us);
+            case 'G': case 'g': /* Close BOTH gripper doors (staggered 250 ms to protect LM7805) */
+                current_left_servo_us  = SERVO_LEFT_CLOSE_US;
+                pending_right_servo_us = SERVO_RIGHT_CLOSE_US;
+                right_servo_delay_10ms = 25U;
+                Servo_Set_Pulse_Us(current_left_servo_us, current_right_servo_us);
+                Bluetooth_Send_String("GRIP:CLOSE\r\n");
                 break;
-            case 'O': case 'o': /* Open gripper claw to release ball in unload zone */
-                current_claw_us = SERVO_CLAW_OPEN_US;
-                Servo_Set_Pulse_Us(current_lift_us, current_claw_us);
+            case 'O': case 'o': /* Open BOTH gripper doors (staggered 250 ms to protect LM7805) */
+                current_left_servo_us  = SERVO_LEFT_OPEN_US;
+                pending_right_servo_us = SERVO_RIGHT_OPEN_US;
+                right_servo_delay_10ms = 25U;
+                Servo_Set_Pulse_Us(current_left_servo_us, current_right_servo_us);
+                Bluetooth_Send_String("GRIP:OPEN\r\n");
                 break;
-            case 'U': case 'u': /* Raise pickup arm to carry pose */
-                current_lift_us = SERVO_LIFT_UP_US;
-                Servo_Set_Pulse_Us(current_lift_us, current_claw_us);
+            case 'U': case 'u': /* Single-door test/trim: open PB10 only */
+                current_left_servo_us = SERVO_LEFT_OPEN_US;
+                Servo_Set_Pulse_Us(current_left_servo_us, current_right_servo_us);
                 break;
-            case 'J': case 'j': /* Lower pickup arm to ball level */
-                current_lift_us = SERVO_LIFT_DOWN_US;
-                Servo_Set_Pulse_Us(current_lift_us, current_claw_us);
+            case 'J': case 'j': /* Single-door test/trim: close PB10 only */
+                current_left_servo_us = SERVO_LEFT_CLOSE_US;
+                Servo_Set_Pulse_Us(current_left_servo_us, current_right_servo_us);
                 break;
             default:
                 break;
@@ -201,8 +220,10 @@ int main(void)
     ToF_Hold_All_In_Reset(); /* Hold PG0, PG1, PG2 LOW first so 0x29 bus is clean */
     I2C1_Bus_Init();         /* Init shared 100 kHz I2C1 bus on PB8 (SCL) & PB9 (SDA) */
 
+#if ENABLE_TOF_SENSORS
     /* Library 2: Wake 3x VL53LXX-V2 one by one -> reassign to 0x30, 0x31, 0x32 */
     ToF_Init_All();
+#endif
 
     /* Library 3: Init TCS34725 RGB Colour Sensor at default address 0x29 */
     ColorSensor_Init();
@@ -210,12 +231,30 @@ int main(void)
     /* Library 1: Init TB6612FNG PWM/Dir/STBY, Servos, Encoders, Cascaded PID, and MPU-6050 */
     MotorMPU_Init(APB1_TIMER_CLK_HZ, APB2_TIMER_CLK_HZ);
     DrivePID_Init(&drive_pid);
-    Servo_Set_Pulse_Us(current_lift_us, current_claw_us);
+    Servo_Set_Pulse_Us(current_left_servo_us, current_right_servo_us);
     MPU6050_Init_And_Calibrate(&imu_data); /* Keep robot still ~0.3 s for gyro zero calibration */
 
     /* Library 4: Init ZS-040 Bluetooth serial link on USART2 (PD5=TX, PD6=RX @ 9600 baud) */
     Bluetooth_Init(APB1_CLK_HZ, 9600UL);
     Bluetooth_Send_String("AIROST CASCADED PID READY\r\n");
+
+    /* Scan I2C1 bus once at boot & print all responsive 7-bit addresses + color_chip_id */
+    static const char hex_digits[] = "0123456789ABCDEF";
+    Bluetooth_Send_String("I2C_FOUND:");
+    for (uint8_t addr = 0x08U; addr <= 0x77U; addr++) {
+        if (I2C1_Ping(addr)) {
+            if (i2c_found_count < 8U) {
+                i2c_found[i2c_found_count++] = addr;
+            }
+            Bluetooth_Send_String(" 0x");
+            Bluetooth_Send_Char(hex_digits[(addr >> 4U) & 0x0FU]);
+            Bluetooth_Send_Char(hex_digits[addr & 0x0FU]);
+        }
+    }
+    Bluetooth_Send_String(" CID:0x");
+    Bluetooth_Send_Char(hex_digits[(color_chip_id >> 4U) & 0x0FU]);
+    Bluetooth_Send_Char(hex_digits[color_chip_id & 0x0FU]);
+    Bluetooth_Send_String("\r\n");
 
     uint32_t loop_tick = 0U;
     /* USER CODE END 2 */
@@ -235,15 +274,24 @@ int main(void)
         /* B. Integrate MPU-6050 Z-axis gyro yaw angle every 10 ms */
         MPU6050_Update_Yaw(&imu_data, LOOP_DT_SEC);
 
-        /* C. Poll 3x ToF distance sensors and TCS34725 colour sensor every 50 ms (20 Hz) */
+        /* C. Poll 3x ToF distance sensors (when enabled) and TCS34725 colour sensor every 50 ms (20 Hz) */
         if ((loop_tick % 5U) == 0U) {
+#if ENABLE_TOF_SENSORS
             ToF_Read_All(&tof_data);
+#endif
             ColorSensor_Read_RGBC(&color_data);
 
-            /* Latch target ball station the first time a Red/Blue/Green tile is detected */
-            if (target_station == COLOR_NONE && color_data.detected != COLOR_NONE) {
-                target_station = color_data.detected;
-                MPU6050_Reset_Yaw(&imu_data);
+            /* Only latch target ball station in Auto mode after 4 consecutive matching readings (200 ms) */
+            if (robot_state == STATE_AUTO_LINE_FOLLOW && target_station == COLOR_NONE) {
+                if (color_data.detected != COLOR_NONE && color_data.detected == last_seen_color) {
+                    if (++color_stable_cnt >= 4U) {
+                        target_station = color_data.detected;
+                        MPU6050_Reset_Yaw(&imu_data);
+                    }
+                } else {
+                    last_seen_color  = color_data.detected;
+                    color_stable_cnt = (color_data.detected != COLOR_NONE) ? 1U : 0U;
+                }
             }
         }
 
@@ -330,7 +378,14 @@ int main(void)
             }
         }
 
-        /* E. Run Inner-Loop Left & Right Wheel Encoder Speed PID every 10 ms (reads TIM3/TIM4) */
+        /* E. Fire staggered Right servo update after 250 ms & run 10 ms Wheel Encoder Speed PID */
+        if (right_servo_delay_10ms > 0U) {
+            right_servo_delay_10ms--;
+            if (right_servo_delay_10ms == 0U) {
+                current_right_servo_us = pending_right_servo_us;
+                Servo_Set_Pulse_Us(current_left_servo_us, current_right_servo_us);
+            }
+        }
         DrivePID_Update_10ms(&drive_pid, LOOP_DT_SEC);
 
         /* F. Blink onboard Green LED (LD1 / PB0) & send Bluetooth telemetry every 250 ms (4 Hz) */
@@ -338,8 +393,10 @@ int main(void)
         alive_counter++;
         if ((loop_tick % 25U) == 0U) {
             GPIOB->ODR ^= (1UL << 0U); /* Visual heartbeat: blinking Green LD1 proves firmware is alive! */
-            Bluetooth_Send_Telemetry(last_line_err,
-                                     (uint8_t)target_station,
+            Bluetooth_Send_Telemetry(live_line_err,
+                                     (robot_state == STATE_MANUAL_BLUETOOTH)
+                                         ? (uint8_t)color_data.detected
+                                         : (uint8_t)target_station,
                                      tof_data.front_mm,
                                      (int16_t)imu_data.yaw_deg);
         }

@@ -34,6 +34,10 @@ typedef struct {
     StationColor_t detected;
 } TCS34725_Data_t;
 
+/* Live diagnostics (0x44 = TCS34725, 0x4D = TCS34727, 0x00 = no response; enable = 0x03 when running) */
+extern volatile uint8_t color_chip_id;
+extern volatile uint8_t color_enable_readback;
+
 /* Power on TCS34725, set 24 ms integration time and 4x gain */
 int            ColorSensor_Init(void);
 

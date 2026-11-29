@@ -73,9 +73,9 @@ void I2C1_Bus_Init(void)
     RCC->APB1RSTR |=  RCC_APB1RSTR_I2C1RST;
     RCC->APB1RSTR &= ~RCC_APB1RSTR_I2C1RST;
 
-    /* 4. Disable I2C1, program ST RM0385 Table 149 100 kHz timing for 16 MHz I2CCLK, then enable */
+    /* 4. Disable I2C1, program 50 kHz timing for 16 MHz I2CCLK (extra noise/cable margin), then enable */
     I2C1->CR1     &= ~I2C_CR1_PE;
-    I2C1->TIMINGR  = 0x30420F13UL; /* PRESC=3, SCLDEL=4, SDADEL=2, SCLH=15, SCLL=19 => 100 kHz */
+    I2C1->TIMINGR  = 0x70420F13UL; /* PRESC=7, SCLDEL=4, SDADEL=2, SCLH=15, SCLL=19 => 50 kHz */
     I2C1->CR1     |= I2C_CR1_PE;
 }
 
@@ -118,6 +118,33 @@ static int i2c1_wait_flag(uint32_t flag)
         }
     }
     return 0;
+}
+
+/**
+ * @brief  Probe a 7-bit I2C address using a 0-byte write + STOP; returns 1 on ACK, 0 on NACK.
+ */
+int I2C1_Ping(uint8_t dev_addr7)
+{
+    i2c1_recover_if_stuck();
+    I2C1->ICR = I2C_ICR_STOPCF | I2C_ICR_NACKCF | I2C_ICR_BERRCF | I2C_ICR_ARLOCF;
+
+    I2C1->CR2 = ((uint32_t)(dev_addr7 << 1U) & I2C_CR2_SADD) |
+                I2C_CR2_AUTOEND |
+                I2C_CR2_START;
+
+    uint32_t t = I2C_TIMEOUT;
+    while (!(I2C1->ISR & I2C_ISR_STOPF)) {
+        if (--t == 0U) {
+            I2C1->CR1 &= ~I2C_CR1_PE;
+            __NOP(); __NOP();
+            I2C1->CR1 |= I2C_CR1_PE;
+            return 0;
+        }
+    }
+
+    int acked = ((I2C1->ISR & I2C_ISR_NACKF) == 0U) ? 1 : 0;
+    I2C1->ICR = I2C_ICR_STOPCF | I2C_ICR_NACKCF | I2C_ICR_BERRCF | I2C_ICR_ARLOCF;
+    return acked;
 }
 
 /**

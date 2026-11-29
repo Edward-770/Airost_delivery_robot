@@ -184,8 +184,8 @@ void DrivePID_Init(DrivePID_State_t *drive)
      *   Input  : Encoder ticks measured per 10 ms (~10..35 ticks/10ms on 25 mm metal gearmotors)
      *   Output : TB6612FNG PWM adjustment (-1000..+1000)
      */
-    PID_Init(&drive->left_speed_pid,  22.0f, 85.0f, 0.45f, 10.0f, 1000.0f);
-    PID_Init(&drive->right_speed_pid, 22.0f, 85.0f, 0.45f, 10.0f, 1000.0f);
+    PID_Init(&drive->left_speed_pid,  12.0f, 55.0f, 0.0f, 15.0f, 700.0f);
+    PID_Init(&drive->right_speed_pid, 12.0f, 55.0f, 0.0f, 15.0f, 700.0f);
 
     /* Outer-Loop Line Steering PID:
      *   Input  : Line centroid error (-2000..+2000)
@@ -212,6 +212,8 @@ void DrivePID_Reset(DrivePID_State_t *drive)
     drive->target_right_ticks = 0.0f;
     drive->left_pwm_out       = 0;
     drive->right_pwm_out      = 0;
+    TIM3->CNT                 = 0U;
+    TIM4->CNT                 = 0U;
     Motor_Stop();
 }
 
@@ -244,9 +246,9 @@ void DrivePID_Update_10ms(DrivePID_State_t *drive, float dt_sec)
         return;
     }
 
-    /* 3. Velocity Feedforward (instant response) + Encoder Feedback PID (eliminates slip/load error) */
-    float left_ff  = drive->target_left_ticks  * 18.0f;
-    float right_ff = drive->target_right_ticks * 18.0f;
+    /* 3. Velocity Feedforward (instant response, Right boosted slightly for gearbox stiction) + PI */
+    float left_ff  = drive->target_left_ticks  * 14.0f;
+    float right_ff = drive->target_right_ticks * 16.5f;
 
     float left_pid_out  = PID_Compute(&drive->left_speed_pid,
                                       drive->target_left_ticks,
@@ -259,6 +261,12 @@ void DrivePID_Update_10ms(DrivePID_State_t *drive, float dt_sec)
 
     float l_total = left_ff  + left_pid_out;
     float r_total = right_ff + right_pid_out;
+
+    /* Prevent violent forward-to-reverse slamming on overshoot (eliminates jerky stutter!) */
+    if (drive->target_left_ticks  > 0.0f && l_total < 0.0f) l_total = 0.0f;
+    if (drive->target_left_ticks  < 0.0f && l_total > 0.0f) l_total = 0.0f;
+    if (drive->target_right_ticks > 0.0f && r_total < 0.0f) r_total = 0.0f;
+    if (drive->target_right_ticks < 0.0f && r_total > 0.0f) r_total = 0.0f;
 
     if (l_total >  1000.0f) l_total =  1000.0f;
     if (l_total < -1000.0f) l_total = -1000.0f;
@@ -334,7 +342,7 @@ int16_t Encoder_Get_Right_Delta(void)
 {
     int16_t d = (int16_t)TIM4->CNT;
     TIM4->CNT = 0U;
-    return d;
+    return (int16_t)(-d); /* Negated: Right motor is mirror-mounted relative to Left motor */
 }
 
 /**
@@ -350,7 +358,7 @@ int MPU6050_Init_And_Calibrate(MPU6050_Data_t *imu)
     if (I2C1_Write_Reg8(MPU6050_ADDR7, MPU6050_REG_PWR_MGMT, 0x01U) != 0) {
         return -1;
     }
-    Robot_Delay_Ms(20U);
+    Robot_Delay_Ms(100U); /* Allow MEMS gyro oscillator to settle completely */
 
     /* Configure 125 Hz sample rate, 42 Hz DLPF, +-500 deg/s gyro (65.5 LSB/(deg/s)), +-2g accel */
     I2C1_Write_Reg8(MPU6050_ADDR7, MPU6050_REG_SMPLRT,   0x07U);
@@ -358,17 +366,21 @@ int MPU6050_Init_And_Calibrate(MPU6050_Data_t *imu)
     I2C1_Write_Reg8(MPU6050_ADDR7, MPU6050_REG_GYRO_CFG, 0x08U);
     I2C1_Write_Reg8(MPU6050_ADDR7, MPU6050_REG_ACC_CFG,  0x00U);
 
-    /* Measure stationary zero-rate bias over 100 samples to prevent heading drift */
-    int32_t sum_gz = 0;
-    uint8_t buf[14];
-    for (uint32_t i = 0U; i < 100U; i++) {
+    /* Measure stationary zero-rate bias over 200 valid samples to prevent heading drift */
+    int32_t  sum_gz = 0;
+    uint32_t valid  = 0U;
+    uint8_t  buf[14];
+    for (uint32_t i = 0U; i < 200U; i++) {
         if (I2C1_Read_Multi8(MPU6050_ADDR7, MPU6050_REG_ACCEL_X, buf, 14U) == 0) {
             int16_t gz = (int16_t)(((uint16_t)buf[12] << 8U) | buf[13]);
             sum_gz += gz;
+            valid++;
         }
-        Robot_Delay_Ms(3U);
+        Robot_Delay_Ms(2U);
     }
-    imu->gyro_z_bias = (float)sum_gz / 100.0f;
+    if (valid > 0U) {
+        imu->gyro_z_bias = (float)sum_gz / (float)valid;
+    }
     return 0;
 }
 
@@ -388,9 +400,9 @@ int MPU6050_Update_Yaw(MPU6050_Data_t *imu, float dt_sec)
     imu->gyro_y  = (int16_t)(((uint16_t)buf[10] << 8U) | buf[11]);
     imu->gyro_z  = (int16_t)(((uint16_t)buf[12] << 8U) | buf[13]);
 
-    /* Convert raw LSB to deg/s (+-500 deg/s => 65.5 LSB per deg/s) with deadband noise filter */
+    /* Convert raw LSB to deg/s (+-500 deg/s => 65.5 LSB per deg/s) with thermal-drift deadband */
     float rate_dps = ((float)imu->gyro_z - imu->gyro_z_bias) / 65.5f;
-    if (rate_dps > 0.35f || rate_dps < -0.35f) {
+    if (rate_dps > 1.20f || rate_dps < -1.20f) {
         imu->yaw_deg += rate_dps * dt_sec;
     }
     return 0;

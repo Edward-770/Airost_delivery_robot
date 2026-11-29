@@ -20,8 +20,11 @@
 #include "stm32f7xx.h"
 #include <stdint.h>
 
-/* Initialize I2C1 on PB8 (SCL) and PB9 (SDA) at 100 kHz standard mode */
+/* Initialize I2C1 on PB8 (SCL) and PB9 (SDA) at 50 kHz */
 void I2C1_Bus_Init(void);
+
+/* Probe a 7-bit I2C address; returns 1 if device ACKs, 0 if NACK/absent */
+int  I2C1_Ping(uint8_t dev_addr7);
 
 /* 8-bit register address read/write (used by MPU-6050, TCS34725, and VL53L0X) */
 int  I2C1_Write_Reg8(uint8_t dev_addr7, uint8_t reg, uint8_t data);

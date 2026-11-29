@@ -10,10 +10,15 @@
 #include "bluetooth.h"
 
 #define BT_RX_BUF_SIZE 32U
+#define BT_TX_BUF_SIZE 128U
 
 static volatile char     bt_rx_buf[BT_RX_BUF_SIZE];
 static volatile uint8_t  bt_rx_head = 0U;
 static volatile uint8_t  bt_rx_tail = 0U;
+
+static volatile char     bt_tx_buf[BT_TX_BUF_SIZE];
+static volatile uint8_t  bt_tx_head = 0U;
+static volatile uint8_t  bt_tx_tail = 0U;
 
 volatile char     bt_last_char = 0;
 volatile uint32_t bt_rx_count  = 0U;
@@ -67,6 +72,15 @@ void USART2_IRQHandler(void)
             bt_rx_head = next;
         }
     }
+
+    if ((USART2->CR1 & USART_CR1_TXEIE) && (USART2->ISR & USART_ISR_TXE)) {
+        if (bt_tx_tail != bt_tx_head) {
+            USART2->TDR = (uint8_t)bt_tx_buf[bt_tx_tail];
+            bt_tx_tail = (uint8_t)((bt_tx_tail + 1U) & (BT_TX_BUF_SIZE - 1U));
+        } else {
+            USART2->CR1 &= ~USART_CR1_TXEIE;
+        }
+    }
 }
 
 /**
@@ -85,10 +99,14 @@ int Bluetooth_Read_Char_NonBlocking(char *ch)
 
 void Bluetooth_Send_Char(char ch)
 {
-    while (!(USART2->ISR & USART_ISR_TXE)) {
-        /* Wait until transmit data register is ready */
+    __disable_irq();
+    uint8_t next = (uint8_t)((bt_tx_head + 1U) & (BT_TX_BUF_SIZE - 1U));
+    if (next != bt_tx_tail) {
+        bt_tx_buf[bt_tx_head] = ch;
+        bt_tx_head = next;
+        USART2->CR1 |= USART_CR1_TXEIE;
     }
-    USART2->TDR = (uint8_t)ch;
+    __enable_irq();
 }
 
 void Bluetooth_Send_String(const char *str)
